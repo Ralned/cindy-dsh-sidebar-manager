@@ -1,0 +1,7 @@
+{
+  "name": "DSH Plugin Manager",
+  "description": "Browse the dsh market, manage local dsh engine (acp) plugins and patches, and open dsh web UI plugins right in Cindy's sidebar.",
+  "mainView": {
+    "title": "DSH Plugins"
+  }
+}

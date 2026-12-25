@@ -1,0 +1,7 @@
+{
+  "name": "DSH 插件管理",
+  "description": "在 Cindy 全局侧边栏浏览 dsh 市场、管理本机 dsh 引擎（acp）插件与补丁，并一键在右侧栏打开 dsh web 查看网页 UI 插件。",
+  "mainView": {
+    "title": "DSH 插件管理"
+  }
+}

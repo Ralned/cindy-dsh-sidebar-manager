@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.206",
+  "id": "dsh-sidebar-manager",
+  "name": "DSH 插件管理",
+  "icon": "assets/icon.png",
+  "version": "1.0.0",
+  "releaseNotes": "首次正式发布 v1.0.0：主界面整页视图浏览 9,000+ dsh 市场插件、管理 acp 插件与 cordis.patch.yml 补丁、默认同步安装到 web profile、内置 Node.js / dsh / pnpm / dsh-market 前置检测与安装引导、支持 dsh web 启动并在侧栏或浏览器预览，采用 DeepSeek Harness 官方鲸鱼图标。",
+  "entry": "main.js",
+  "description": "在 Cindy 全局侧边栏浏览 dsh 市场、管理本机 dsh 引擎（acp）插件与补丁，并一键在右侧栏打开 dsh web 查看网页 UI 插件。",
+  "readme": {
+    "en": "intro/en.md",
+    "zh-CN": "intro/zh-CN.md"
+  },
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "network": {
+    "hosts": [
+      "cdn.jsdelivr.net",
+      "dshmarket.com"
+    ]
+  },
+  "preview": {
+    "hosts": [
+      "127.0.0.1",
+      "localhost"
+    ]
+  },
+  "mainView": {
+    "title": "DSH 插件管理",
+    "icon": "puzzle",
+    "navIcon": "assets/nav.svg",
+    "html": "main-view.html",
+    "open": "page"
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 120
+  }
+}

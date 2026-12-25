@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DSH 插件管理</title>
+  <link rel="stylesheet" href="/main-view.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-title">
+        <span class="title-text" id="t-title">DSH 插件管理</span>
+        <span class="badge badge-muted" id="env-version">…</span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary btn-sm web-btn" id="btn-open-web">
+          <span class="chip-dot" id="web-top-dot"></span>
+          <span id="t-open-web">Web UI</span>
+        </button>
+        <button type="button" class="btn btn-icon" id="btn-refresh" aria-label="Refresh">↻</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab is-active" data-tab="market" role="tab" aria-selected="true" id="tab-market">市场</button>
+      <button type="button" class="tab" data-tab="plugins" role="tab" aria-selected="false" id="tab-plugins">已安装</button>
+      <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false" id="tab-settings">设置</button>
+    </nav>
+
+    <div class="status-banner is-hidden" id="toast-banner" role="status"></div>
+
+    <div class="web-fallback-bar is-hidden" id="web-fallback-bar">
+      <div class="web-fallback-text">
+        <span class="small" id="web-fallback-msg"></span>
+        <span class="mono small muted truncate" id="web-fallback-url"></span>
+      </div>
+      <div class="confirm-actions">
+        <a class="btn btn-primary btn-sm" id="web-fallback-open" href="http://127.0.0.1:3080" target="_blank" rel="noopener noreferrer">在浏览器打开 ↗</a>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-web-copy-url">复制地址</button>
+        <button type="button" class="link-btn" id="btn-web-fallback-close" aria-label="Close">×</button>
+      </div>
+    </div>
+
+    <!-- Market Tab (default) -->
+    <section class="panel" id="panel-market">
+      <!-- Setup / Prerequisite Card (shown when pnpm or dsh-market is missing/disabled) -->
+      <div class="card market-setup-card is-hidden" id="market-setup-card">
+        <div class="card-head">
+          <span class="card-title" id="t-setup-title">尚未就绪：安装前置与 dsh-market</span>
+        </div>
+        <p class="card-desc" id="t-setup-desc">检测到本机 dsh 引擎尚未完成前置或 dsh-market 安装，可一键完成安装并启用。</p>
+        <div class="prereq-row">
+          <span class="badge badge-muted" id="prereq-node">Node.js</span>
+          <span class="badge badge-muted" id="prereq-dsh">dsh</span>
+          <span class="badge badge-muted" id="prereq-pnpm">pnpm</span>
+          <span class="badge badge-muted" id="prereq-market">dsh-market</span>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn-primary" id="btn-bootstrap-market">一键安装前置与 dsh-market</button>
+          <a class="btn btn-secondary is-hidden" id="node-download-link" href="https://nodejs.org/en/download" target="_blank" rel="noopener noreferrer">下载 Node.js ↗</a>
+        </div>
+        <div class="log-box is-hidden" id="setup-log-box">
+          <div class="log-head">
+            <span class="small mono truncate" id="setup-log-command"></span>
+            <button type="button" class="link-btn" id="btn-setup-log-clear">清除</button>
+          </div>
+          <pre class="log-pre" id="setup-log-pre"></pre>
+        </div>
+      </div>
+
+      <!-- Search & Filter -->
+      <div class="card catalog-controls">
+        <div class="search-row">
+          <input type="search" class="input" id="catalog-search" placeholder="搜索 9,000+ dsh 引擎插件…" autocomplete="off">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-catalog-refresh" aria-label="Reload catalog">↻</button>
+        </div>
+        <div class="filter-row">
+          <select id="catalog-category" class="select select-flex">
+            <option value="">全部分类</option>
+          </select>
+          <select id="catalog-sort" class="select">
+            <option value="downloads">下载量</option>
+            <option value="stars">Stars</option>
+            <option value="recent">最近更新</option>
+          </select>
+        </div>
+        <div class="env-row">
+          <span class="muted small" id="catalog-meta">—</span>
+          <span class="muted small mono" id="catalog-source"></span>
+        </div>
+      </div>
+
+      <!-- Catalog Results -->
+      <div class="catalog-list" id="catalog-list">
+        <div class="card empty-state" id="catalog-empty">正在加载市场目录…</div>
+      </div>
+
+      <button type="button" class="btn btn-secondary is-hidden" id="btn-catalog-more">加载更多</button>
+
+      <p class="hint-note" id="t-market-note">
+        提示：安装后需新开/重启 Cindy 的 dsh 引擎会话才会生效；纯 Web UI 面板不会在 ACP 对话中渲染。
+      </p>
+    </section>
+
+    <!-- Installed Plugins Tab (env strip & market card moved into Settings) -->
+    <section class="panel is-hidden" id="panel-plugins">
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title" id="t-add-title">手动安装 dsh 引擎插件</span>
+          <span class="badge badge-muted mono" id="plugins-profile-badge">acp</span>
+        </div>
+        <form class="add-form" id="add-form">
+          <input type="text" class="input mono" id="add-spec" placeholder="例如：dsh-plan-note 或 github:owner/repo" autocomplete="off">
+          <button type="submit" class="btn btn-secondary" id="btn-add-submit">安装</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title" id="t-installed-title">已安装插件</span>
+          <span class="badge badge-muted" id="plugins-count">0</span>
+        </div>
+        <div class="plugin-list" id="plugin-list">
+          <div class="empty-state" id="plugins-empty">正在读取…</div>
+        </div>
+      </div>
+
+      <div class="log-box is-hidden" id="plugin-log-box">
+        <div class="log-head">
+          <span class="small mono truncate" id="plugin-log-command"></span>
+          <button type="button" class="link-btn" id="btn-plugin-log-clear">清除</button>
+        </div>
+        <pre class="log-pre" id="plugin-log-pre"></pre>
+      </div>
+
+      <p class="hint-note" id="t-acp-note">
+        提示：增删插件后需新开/重启 Cindy 的 dsh 引擎会话才会生效。
+      </p>
+    </section>
+
+    <!-- Settings Tab (includes moved Env, dsh-market, Basic Settings, and Cordis Patches) -->
+    <section class="panel is-hidden" id="panel-settings">
+      <!-- 1. Environment (moved from Plugins #1) -->
+      <div class="env-strip card">
+        <div class="card-head">
+          <span class="card-title" id="t-env-title">环境状态</span>
+        </div>
+        <div class="env-row">
+          <span class="label">Node.js</span>
+          <div class="list-item-actions">
+            <span class="badge badge-muted" id="env-node-badge">…</span>
+            <button type="button" class="btn btn-primary btn-sm is-hidden" id="btn-install-node">安装 Node.js</button>
+          </div>
+        </div>
+        <div class="env-row">
+          <span class="label" id="t-env-dsh">dsh</span>
+          <span class="value mono truncate" id="env-dsh-path">—</span>
+        </div>
+        <div class="env-row">
+          <span class="label">pnpm</span>
+          <div class="list-item-actions">
+            <span class="badge badge-muted" id="env-pnpm-badge">…</span>
+            <button type="button" class="btn btn-primary btn-sm is-hidden" id="btn-install-pnpm">安装 pnpm</button>
+          </div>
+        </div>
+        <div class="env-row">
+          <span class="label" id="t-env-home">DSH_HOME</span>
+          <span class="value mono truncate" id="env-dsh-home">—</span>
+        </div>
+        <div class="profile-row">
+          <span class="label" id="t-profile-label">引擎 Profile</span>
+          <span class="badge badge-muted mono" id="env-profile-badge">acp</span>
+        </div>
+      </div>
+
+      <!-- 2. dsh-market card (moved from Plugins #2) -->
+      <div class="card market-card">
+        <div class="card-head">
+          <div class="market-heading">
+            <span class="card-title">dsh-market</span>
+            <span class="badge" id="market-status-badge">检测中</span>
+          </div>
+          <span class="muted small mono" id="market-version"></span>
+        </div>
+        <p class="card-desc" id="t-market-desc">为本机 dsh 引擎（acp）下载并启用 dsh-market。</p>
+
+        <div class="action-row">
+          <button type="button" class="btn btn-primary" id="btn-market-primary">下载并启用 dsh-market</button>
+          <button type="button" class="btn btn-secondary is-hidden" id="btn-market-update">更新</button>
+          <button type="button" class="btn btn-danger-ghost is-hidden" id="btn-market-remove">移除</button>
+        </div>
+
+        <div class="confirm-bar is-hidden" id="market-confirm-bar">
+          <span class="small" id="market-confirm-text"></span>
+          <div class="confirm-actions">
+            <button type="button" class="btn btn-danger btn-sm" id="btn-market-confirm-yes">确认</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-market-confirm-no">取消</button>
+          </div>
+        </div>
+
+        <div class="log-box is-hidden" id="log-box">
+          <div class="log-head">
+            <span class="small mono truncate" id="log-command"></span>
+            <button type="button" class="link-btn" id="btn-log-clear">清除</button>
+          </div>
+          <pre class="log-pre" id="log-pre"></pre>
+        </div>
+      </div>
+
+      <!-- 2.5 Web UI Preview (dsh web) -->
+      <div class="card" id="web-ui-card">
+        <div class="card-head">
+          <div class="market-heading">
+            <span class="card-title" id="t-web-card-title">Web UI 侧栏预览（dsh web）</span>
+            <span class="badge badge-muted" id="web-status-badge">未启动</span>
+          </div>
+          <span class="muted small mono" id="web-url-label">127.0.0.1:3080</span>
+        </div>
+        <p class="card-desc" id="t-web-card-desc">在 Cindy 右侧栏内置浏览器中打开本机 dsh web，原样使用 dsh-context 等全部网页 UI 插件。</p>
+        <div class="action-row">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-web-open-settings">启动并在右侧栏打开</button>
+          <a class="btn btn-secondary btn-sm is-hidden" id="link-web-browser" href="http://127.0.0.1:3080" target="_blank" rel="noopener noreferrer">在浏览器打开 ↗</a>
+          <button type="button" class="btn btn-secondary btn-sm is-hidden" id="btn-web-copy-settings">复制地址</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm is-hidden" id="btn-web-stop">停止</button>
+        </div>
+        <div class="log-box is-hidden" id="web-log-box">
+          <div class="log-head">
+            <span class="small mono">dsh web</span>
+            <button type="button" class="link-btn" id="btn-web-log-clear">清除</button>
+          </div>
+          <pre class="log-pre" id="web-log-pre"></pre>
+        </div>
+      </div>
+
+      <!-- 3. Basic Settings -->
+      <form class="card settings-form" id="settings-form">
+        <div class="card-head">
+          <span class="card-title" id="t-basic-settings-title">路径与安装源</span>
+        </div>
+        <div class="field">
+          <label class="label" for="set-dsh-path" id="t-set-dsh-path">dsh 可执行文件路径（留空自动查找）</label>
+          <input type="text" class="input mono" id="set-dsh-path" placeholder="/Users/.../.local/bin/dsh">
+        </div>
+        <div class="field">
+          <label class="label" for="set-dsh-home" id="t-set-dsh-home">DSH_HOME 目录（留空默认 ~/.dsh）</label>
+          <input type="text" class="input mono" id="set-dsh-home" placeholder="~/.dsh">
+        </div>
+        <div class="field">
+          <label class="label" for="set-default-profile" id="t-set-profile">引擎 Profile 名称（默认 acp）</label>
+          <input type="text" class="input mono" id="set-default-profile" placeholder="acp" autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="label" for="set-web-port" id="t-set-web-port">Web UI 端口（默认 3080）</label>
+          <input type="number" class="input mono" id="set-web-port" min="1024" max="65535" placeholder="3080">
+        </div>
+        <label class="check-row" for="set-sync-web">
+          <input type="checkbox" id="set-sync-web" checked>
+          <span class="small" id="t-set-sync-web">安装插件时同步安装到 web profile（用于在右侧栏预览网页 UI 插件）</span>
+        </label>
+        <div class="field">
+          <label class="label" for="set-market-source" id="t-set-source">dsh-market 安装源</label>
+          <select id="set-market-source" class="select">
+            <option value="npm">npm (dshmarket)</option>
+            <option value="github">GitHub (github:dsh-market/dsh-market)</option>
+          </select>
+        </div>
+        <div class="action-row">
+          <button type="submit" class="btn btn-primary" id="btn-settings-save">保存设置</button>
+          <button type="button" class="btn btn-secondary" id="btn-settings-reset">恢复默认</button>
+        </div>
+      </form>
+
+      <!-- 4. Cordis Patches (moved from Patches tab) -->
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title" id="t-patch-section-title">Cordis 补丁配置</span>
+        </div>
+        <div class="scope-row">
+          <button type="button" class="chip is-active" data-scope="global" id="scope-global">全局补丁</button>
+          <button type="button" class="chip" data-scope="profile" id="scope-profile">引擎补丁 (acp)</button>
+        </div>
+        <div class="env-row">
+          <span class="value mono truncate" id="patch-path">—</span>
+          <span class="badge badge-muted" id="patch-exists-badge">—</span>
+        </div>
+        <p class="hint-note compact" id="t-patch-warn">
+          Cordis 补丁按 id 整条替换。编辑时请保留 WorkBuddy 的 llm-pi-ai 条目，保存前会自动生成 .bak 备份。
+        </p>
+
+        <div class="sub-head">
+          <span class="label" id="t-entries-title">已解析条目</span>
+          <span class="badge badge-muted" id="entries-count">0</span>
+        </div>
+        <div class="entry-list" id="entry-list"></div>
+
+        <div class="sub-head">
+          <span class="label" id="t-raw-title">原始 YAML</span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-patch-save">保存</button>
+        </div>
+        <textarea class="textarea mono" id="patch-editor" rows="10" spellcheck="false"></textarea>
+      </div>
+
+      <p class="hint-note" id="t-settings-note">
+        受插件沙箱隔离限制，本插件不会读取 workbuddy-dsh 等其他插件的私有账号目录。若需管理独立 DSH_HOME，请在此手动填入路径。
+      </p>
+    </section>
+  </div>
+  <script src="/main-view.js"></script>
+</body>
+</html>
