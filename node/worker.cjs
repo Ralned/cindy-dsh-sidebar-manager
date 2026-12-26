@@ -5,7 +5,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const DEFAULT_WEB_PORT = 3080;
 let webProc = null;
@@ -114,9 +114,8 @@ async function handleWebStart(params) {
   let exitInfo = '';
   let child;
   try {
-    child = spawn(dshInfo.command, args, {
+    child = spawnCommand(dshInfo.command, args, {
       env,
-      shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
       cwd: isDir(dshHome) ? dshHome : os.homedir()
     });
@@ -303,6 +302,39 @@ function safeJoinInside(root, ...parts) {
   return target;
 }
 
+function quoteWinCmdArg(arg) {
+  const s = String(arg);
+  if (!s) return '""';
+  const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+  if (/[\s"&|<>^()%!]/.test(s)) {
+    return `"${escaped}"`;
+  }
+  return escaped;
+}
+
+function isWinCmdScript(command) {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(command || ''));
+}
+
+function spawnCommand(command, args, options) {
+  const safeArgs = Array.isArray(args) ? args : [];
+  if (isWinCmdScript(command)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const cmdLine = [quoteWinCmdArg(command), ...safeArgs.map(quoteWinCmdArg)].join(' ');
+    return spawn(comspec, ['/d', '/s', '/c', `"${cmdLine}"`], {
+      ...options,
+      shell: false,
+      windowsHide: true,
+      windowsVerbatimArguments: true
+    });
+  }
+  return spawn(command, safeArgs, {
+    ...options,
+    shell: false,
+    windowsHide: true
+  });
+}
+
 function buildSearchDirs(dshInfo) {
   const home = os.homedir();
   const extra = [
@@ -320,6 +352,30 @@ function buildSearchDirs(dshInfo) {
     '/bin'
   ];
 
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const programData = process.env.ProgramData || 'C:\\ProgramData';
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    extra.unshift(
+      path.join(localAppData, 'Microsoft', 'WindowsApps'),
+      path.join(programFiles, 'nodejs'),
+      path.join(programFilesX86, 'nodejs'),
+      path.join(localAppData, 'Programs', 'nodejs'),
+      path.join(appData, 'npm'),
+      path.join(localAppData, 'pnpm'),
+      path.join(localAppData, 'Volta', 'bin'),
+      path.join(appData, 'fnm', 'aliases', 'default'),
+      path.join(home, 'scoop', 'shims'),
+      path.join(programData, 'chocolatey', 'bin'),
+      process.env.NVM_SYMLINK || '',
+      process.env.NVM_HOME || '',
+      path.join(systemRoot, 'System32')
+    );
+  }
+
   // Include both the dsh symlink dir and its real target dir (e.g. ~/.local/node/bin)
   const dshDirs = [];
   if (dshInfo && dshInfo.command) {
@@ -332,21 +388,47 @@ function buildSearchDirs(dshInfo) {
     }
   }
 
-  const fromEnv = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const rawPath = process.env.PATH || process.env.Path || '';
+  const fromEnv = rawPath.split(path.delimiter).filter(Boolean);
   const seen = new Set();
   const out = [];
   for (const dir of [...dshDirs, ...fromEnv, ...extra]) {
-    const clean = dir.trim();
-    if (!clean || seen.has(clean)) continue;
-    seen.add(clean);
+    const clean = String(dir || '').trim();
+    if (!clean) continue;
+    const key = process.platform === 'win32' ? clean.toLowerCase() : clean;
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(clean);
   }
   return out;
 }
 
+function whereWinBinary(binName, dshInfo) {
+  if (process.platform !== 'win32') return null;
+  try {
+    const dirs = buildSearchDirs(dshInfo);
+    const res = spawnSync('where.exe', [binName], {
+      env: { ...process.env, PATH: dirs.join(path.delimiter) },
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000
+    });
+    if (res && res.status === 0 && res.stdout) {
+      const lines = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const preferred = lines.find((l) => /\.(exe|cmd|bat)$/i.test(l)) || lines[0];
+      if (preferred) {
+        return { available: true, command: preferred, dir: path.dirname(preferred) };
+      }
+    }
+  } catch {
+    // ignore where.exe failures
+  }
+  return null;
+}
+
 function findBinary(binName, dshInfo) {
   const names = process.platform === 'win32'
-    ? [binName + '.cmd', binName + '.exe', binName]
+    ? [binName + '.cmd', binName + '.exe', binName + '.bat', binName]
     : [binName];
   const dirs = buildSearchDirs(dshInfo);
   for (const dir of dirs) {
@@ -357,6 +439,9 @@ function findBinary(binName, dshInfo) {
       }
     }
   }
+  // Fallback for Windows App Execution Aliases (e.g. winget.exe in WindowsApps)
+  const foundViaWhere = whereWinBinary(binName, dshInfo);
+  if (foundViaWhere) return foundViaWhere;
   return { available: false, command: '', dir: '' };
 }
 
@@ -433,9 +518,8 @@ function runExec(command, args, dshInfo, dshHome, options = {}) {
 
     let child;
     try {
-      child = spawn(command, args, {
+      child = spawnCommand(command, args, {
         env,
-        shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd: isDir(dshHome) ? dshHome : os.homedir()
       });
@@ -817,6 +901,14 @@ function detectNodeInstaller(dshInfo) {
         args: ['install', '--id', 'OpenJS.NodeJS.LTS', '-e', '--accept-source-agreements', '--accept-package-agreements']
       };
     }
+    const choco = findBinary('choco', dshInfo);
+    if (choco.available) {
+      return { available: true, tool: 'choco', command: choco.command, args: ['install', 'nodejs-lts', '-y'] };
+    }
+    const scoop = findBinary('scoop', dshInfo);
+    if (scoop.available) {
+      return { available: true, tool: 'scoop', command: scoop.command, args: ['install', 'nodejs-lts'] };
+    }
   }
   const fnm = findBinary('fnm', dshInfo);
   if (fnm.available) return { available: true, tool: 'fnm', command: fnm.command, args: ['install', '--lts'] };
@@ -910,7 +1002,7 @@ async function handleInstallNode(params) {
       manualUrl: 'https://nodejs.org/en/download',
       command: '',
       stdout: '',
-      stderr: 'No supported Node.js installer found (brew / winget / fnm / volta). Install Node.js LTS from https://nodejs.org/en/download.',
+      stderr: 'No supported Node.js installer found (brew / winget / choco / scoop / fnm / volta). Install Node.js LTS from https://nodejs.org/en/download.',
       env: await inspectEnv(params)
     };
   }
@@ -1105,7 +1197,7 @@ async function handleBootstrapMarket(params) {
         manualUrl: 'https://nodejs.org/en/download',
         command: '',
         stdout: '',
-        stderr: 'No supported Node.js installer found (brew / winget / fnm / volta). Install Node.js LTS from https://nodejs.org/en/download.',
+        stderr: 'No supported Node.js installer found (brew / winget / choco / scoop / fnm / volta). Install Node.js LTS from https://nodejs.org/en/download.',
         env,
         state: await listPluginsForProfile({ profile, dshHome, dshPath: params && params.dshPath })
       };
