@@ -6,6 +6,248 @@ const CATALOG_URLS = [
   'https://dshmarket.com/index.json'
 ];
 const CATALOG_TTL_MS = 15 * 60 * 1000;
+const NODE_DIST_INDEX_URL = 'https://nodejs.org/dist/index.json';
+const NODE_DIST_BASE_URL = 'https://nodejs.org/dist/';
+
+let lastDlProgressKey = '';
+
+function emitLog(line, stream = 'info') {
+  channel.postMessage({
+    dir: 'bg->ui',
+    type: 'node-notification',
+    method: 'dsh/log',
+    params: { stream, line: String(line || '').slice(0, 300) }
+  });
+}
+
+function getNodeArchiveTarget(platform, arch) {
+  let osPart = '';
+  let ext = '';
+  if (platform === 'win32') { osPart = 'win'; ext = 'zip'; }
+  else if (platform === 'darwin') { osPart = 'darwin'; ext = 'tar.gz'; }
+  else if (platform === 'linux') { osPart = 'linux'; ext = 'tar.gz'; }
+  else return null;
+
+  let cpuPart = '';
+  if (arch === 'x64') cpuPart = 'x64';
+  else if (arch === 'arm64') cpuPart = 'arm64';
+  else return null;
+
+  return { osPart, cpuPart, ext };
+}
+
+async function resolveNodeLtsArchive(platform, arch) {
+  const target = getNodeArchiveTarget(platform, arch);
+  if (!target) {
+    throw new Error('Unsupported platform/arch for direct Node.js download: ' + platform + '/' + arch);
+  }
+
+  emitLog('正在从 nodejs.org 查询最新 Node.js LTS 版本…');
+  const idxRes = await cindy.fetch({
+    url: NODE_DIST_INDEX_URL,
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    timeoutMs: 30_000,
+    as: 'text'
+  });
+  if (!idxRes || !idxRes.ok || idxRes.status < 200 || idxRes.status >= 300) {
+    throw new Error('Failed to fetch nodejs.org dist index: ' + ((idxRes && (idxRes.message || ('HTTP ' + idxRes.status))) || 'error'));
+  }
+
+  const list = JSON.parse(idxRes.body);
+  const lts = Array.isArray(list) ? list.find((item) => item && item.lts && typeof item.version === 'string' && /^v\d+\.\d+\.\d+$/.test(item.version)) : null;
+  if (!lts) {
+    throw new Error('No Node.js LTS release found in nodejs.org dist index.');
+  }
+
+  const version = lts.version;
+  const filename = `node-${version}-${target.osPart}-${target.cpuPart}.${target.ext}`;
+  const url = `${NODE_DIST_BASE_URL}${version}/${filename}`;
+  const shaUrl = `${NODE_DIST_BASE_URL}${version}/SHASUMS256.txt`;
+
+  emitLog(`已锁定 ${version}（${filename}），正在获取 SHA-256 校验值…`);
+  const shaRes = await cindy.fetch({
+    url: shaUrl,
+    method: 'GET',
+    headers: { Accept: 'text/plain' },
+    timeoutMs: 30_000,
+    as: 'text'
+  });
+  if (!shaRes || !shaRes.ok || shaRes.status < 200 || shaRes.status >= 300) {
+    throw new Error('Failed to fetch SHASUMS256.txt: ' + ((shaRes && (shaRes.message || ('HTTP ' + shaRes.status))) || 'error'));
+  }
+
+  let sha256 = '';
+  for (const rawLine of String(shaRes.body || '').split(/\r?\n/)) {
+    const match = rawLine.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (match && match[2].trim() === filename) {
+      sha256 = match[1].toLowerCase();
+      break;
+    }
+  }
+  if (!sha256) {
+    throw new Error('SHA-256 checksum not found for ' + filename);
+  }
+
+  return { version, filename, url, sha256 };
+}
+
+function canUseDownloads() {
+  return Boolean(cindy.downloads && typeof cindy.downloads.start === 'function');
+}
+
+function attachDirectFlag(env) {
+  if (!env || typeof env !== 'object') return env;
+  return { ...env, nodeDirectDownload: canUseDownloads() };
+}
+
+async function installNodeViaDirectDownload(baseParams, envInfo) {
+  if (!canUseDownloads()) {
+    return {
+      ok: false,
+      code: -1,
+      step: 'node',
+      errorCode: 'NODE_INSTALL_MANUAL',
+      manualUrl: 'https://nodejs.org/en/download',
+      command: '',
+      stdout: '',
+      stderr: 'Current Cindy host does not support cindy.downloads. Please upgrade Cindy or install Node.js LTS from https://nodejs.org/en/download.',
+      env: attachDirectFlag(envInfo)
+    };
+  }
+
+  const info = await resolveNodeLtsArchive(envInfo.platform, envInfo.arch);
+  lastDlProgressKey = '';
+  emitLog(`开始下载 ${info.filename}（官方源 + SHA-256 校验）…`);
+  const dlId = `node-lts-${Date.now()}`;
+  const dl = await cindy.downloads.start({
+    id: dlId,
+    url: info.url,
+    sha256: info.sha256
+  });
+  if (!dl || !dl.ok || !dl.token) {
+    return {
+      ok: false,
+      code: -1,
+      step: 'node',
+      errorCode: 'NODE_DOWNLOAD_FAILED',
+      command: info.url,
+      stdout: '',
+      stderr: (dl && (dl.message || dl.errorCode)) || 'Failed to download official Node.js archive.',
+      env: attachDirectFlag(envInfo)
+    };
+  }
+
+  emitLog(`下载并校验完成${dl.fromCache ? '（命中缓存）' : ''}，正在解压安装 ${info.version}…`);
+  const extractRes = await cindy.node.request({
+    method: 'env/install-node-archive',
+    params: {
+      ...baseParams,
+      version: info.version,
+      filename: info.filename
+    },
+    downloadTokens: { archive: dl.token },
+    timeoutMs: 120_000,
+    maxTotalMs: 300_000
+  });
+  if (!extractRes || !extractRes.ok) {
+    return {
+      ok: false,
+      code: -1,
+      step: 'node',
+      errorCode: 'NODE_EXTRACT_FAILED',
+      command: info.filename,
+      stdout: '',
+      stderr: (extractRes && (extractRes.message || extractRes.error)) || 'Failed to extract Node.js archive.',
+      env: attachDirectFlag(envInfo)
+    };
+  }
+
+  const result = extractRes.result || {};
+  return {
+    ...result,
+    env: attachDirectFlag(result.env || envInfo)
+  };
+}
+
+async function handleInstallNodeFlow(params) {
+  const safeParams = params && typeof params === 'object' ? params : {};
+  const inspectRes = await cindy.node.request({ method: 'env/inspect', params: safeParams, timeoutMs: 25_000 });
+  if (!inspectRes || !inspectRes.ok) {
+    return {
+      ok: false,
+      code: -1,
+      command: '',
+      stdout: '',
+      stderr: (inspectRes && (inspectRes.message || inspectRes.error)) || 'env/inspect failed'
+    };
+  }
+  const env = inspectRes.result;
+  if (env.nodeInstaller && env.nodeInstaller.available) {
+    const pkgRes = await cindy.node.request({
+      method: 'env/install-node',
+      params: safeParams,
+      timeoutMs: 60_000,
+      maxTotalMs: 240_000
+    });
+    if (pkgRes && pkgRes.ok && pkgRes.result) {
+      return { ...pkgRes.result, env: attachDirectFlag(pkgRes.result.env || env) };
+    }
+  }
+  return installNodeViaDirectDownload(safeParams, env);
+}
+
+async function handleBootstrapMarketFlow(params) {
+  const safeParams = params && typeof params === 'object' ? params : {};
+  const inspectRes = await cindy.node.request({ method: 'env/inspect', params: safeParams, timeoutMs: 25_000 });
+  if (!inspectRes || !inspectRes.ok) {
+    throw new Error((inspectRes && (inspectRes.message || inspectRes.error)) || 'env/inspect failed');
+  }
+  let env = inspectRes.result;
+  let nodeInstalledNow = false;
+  let nodeStdout = '';
+  let nodeStderr = '';
+
+  if (!(env.node && env.node.available) && !(env.nodeInstaller && env.nodeInstaller.available) && canUseDownloads()) {
+    const dlRes = await installNodeViaDirectDownload(safeParams, env);
+    if (!dlRes.ok) {
+      let state = null;
+      try {
+        const listRes = await cindy.node.request({
+          method: 'plugins/list',
+          params: { profile: safeParams.profile || 'acp', dshHome: safeParams.dshHome, dshPath: safeParams.dshPath },
+          timeoutMs: 25_000
+        });
+        if (listRes && listRes.ok) state = listRes.result;
+      } catch {
+        // ignore
+      }
+      return { ...dlRes, step: 'node', state };
+    }
+    nodeInstalledNow = true;
+    nodeStdout = dlRes.stdout || '';
+    nodeStderr = dlRes.stderr || '';
+    env = dlRes.env || env;
+  }
+
+  const bootRes = await cindy.node.request({
+    method: 'env/bootstrap-market',
+    params: safeParams,
+    timeoutMs: 60_000,
+    maxTotalMs: 240_000
+  });
+  if (!bootRes || !bootRes.ok) {
+    throw new Error((bootRes && (bootRes.message || bootRes.error)) || 'Bootstrap failed');
+  }
+  const result = bootRes.result || {};
+  return {
+    ...result,
+    nodeInstalledNow: Boolean(result.nodeInstalledNow || nodeInstalledNow),
+    stdout: [nodeStdout, result.stdout].filter(Boolean).join('\n').trim(),
+    stderr: [nodeStderr, result.stderr].filter(Boolean).join('\n').trim(),
+    env: attachDirectFlag(result.env || env)
+  };
+}
 
 const ALLOWED_NODE_METHODS = new Set([
   'env/inspect',
@@ -294,6 +536,30 @@ async function handleUiRequest(msg) {
     return;
   }
 
+  if (method === 'env/install-node' || method === 'env/bootstrap-market') {
+    const fn = method === 'env/install-node' ? handleInstallNodeFlow : handleBootstrapMarketFlow;
+    const promise = fn(msg.params && typeof msg.params === 'object' ? msg.params : {});
+    inFlight.set(reqId, promise);
+    let payload;
+    try {
+      const result = await promise;
+      payload = { dir: 'bg->ui', type: 'rpc-response', reqId, ok: true, result };
+    } catch (err) {
+      payload = {
+        dir: 'bg->ui',
+        type: 'rpc-response',
+        reqId,
+        ok: false,
+        error: String(err && err.message ? err.message : err)
+      };
+    } finally {
+      inFlight.delete(reqId);
+    }
+    rememberResult(reqId, payload);
+    channel.postMessage(payload);
+    return;
+  }
+
   const isLong = LONG_METHODS.has(method);
   const promise = cindy.node.request({
     method,
@@ -307,12 +573,13 @@ async function handleUiRequest(msg) {
   try {
     const res = await promise;
     if (res && res.ok) {
+      const finalResult = method === 'env/inspect' ? attachDirectFlag(res.result) : res.result;
       payload = {
         dir: 'bg->ui',
         type: 'rpc-response',
         reqId,
         ok: true,
-        result: res.result
+        result: finalResult
       };
     } else {
       payload = {
@@ -361,5 +628,21 @@ cindy.onHostMessage(function (msg) {
       method: msg.method,
       params: msg.params
     });
+    return;
+  }
+  if (msg.type === 'event' && msg.name === 'download-progress' && msg.data) {
+    const d = msg.data;
+    const phase = String(d.phase || '');
+    const loaded = Number(d.loaded) || 0;
+    const total = Number(d.total) || 0;
+    const pct = total > 0 ? Math.floor((loaded / total) * 10) * 10 : -1;
+    const key = `${d.id || ''}:${phase}:${pct}`;
+    if (key !== lastDlProgressKey) {
+      lastDlProgressKey = key;
+      const detail = total > 0
+        ? `${pct}% (${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)`
+        : (loaded > 0 ? `${(loaded / 1048576).toFixed(1)} MB` : '');
+      emitLog(`[download] ${phase}${detail ? ' · ' + detail : ''}`);
+    }
   }
 });

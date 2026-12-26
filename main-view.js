@@ -23,8 +23,9 @@
       nodeDownloadLink: '下载 Node.js ↗',
       nodeMissing: '未安装',
       nodeInstallBtn: '安装 Node.js',
-      nodeInstalling: '正在安装 Node.js…',
+      nodeInstalling: '正在下载并安装 Node.js…',
       nodeInstallOk: 'Node.js 已安装。',
+      nodeInstallOkDirect: '已从 nodejs.org 官方源安装 Node.js（{dir}），当前插件内可立即使用。',
       nodeManualHint: '未检测到可用的自动安装工具（brew / winget / choco / scoop / fnm / volta），请从官网安装 Node.js LTS。',
       bootstrapAll: '一键安装前置与 dsh-market',
       bootstrapMarketOnly: '下载并启用 dsh-market',
@@ -153,8 +154,9 @@
       nodeDownloadLink: 'Download Node.js ↗',
       nodeMissing: 'Missing',
       nodeInstallBtn: 'Install Node.js',
-      nodeInstalling: 'Installing Node.js…',
+      nodeInstalling: 'Downloading & installing Node.js…',
       nodeInstallOk: 'Node.js installed.',
+      nodeInstallOkDirect: 'Installed Node.js LTS from nodejs.org ({dir}). Ready to use in this plugin.',
       nodeManualHint: 'No automatic installer found (brew / winget / choco / scoop / fnm / volta). Please install Node.js LTS from nodejs.org.',
       bootstrapAll: 'Install prerequisites & dsh-market',
       bootstrapMarketOnly: 'Download & Enable dsh-market',
@@ -668,7 +670,7 @@
     const hasPnpm = Boolean(env.pnpm && env.pnpm.available);
     const hasMarket = Boolean(market.installed);
     const marketEnabled = Boolean(market.enabled);
-    const canAutoInstallNode = Boolean(env.nodeInstaller && env.nodeInstaller.available);
+    const canAutoInstallNode = Boolean((env.nodeInstaller && env.nodeInstaller.available) || env.nodeDirectDownload);
 
     if (hasNode && hasDsh && hasPnpm && hasMarket && marketEnabled) {
       card.classList.add('is-hidden');
@@ -1398,7 +1400,7 @@
         profile: state.profile,
         source: state.prefs.marketSource,
         syncWeb: Boolean(state.prefs.syncWeb)
-      }, 240_000);
+      }, 480_000);
       setOutputLog(res.command, res.stdout, res.stderr, 'setup');
       if (res.env) state.env = res.env;
       if (res.state) state.pluginData = res.state;
@@ -1686,7 +1688,7 @@
     setBusy(true);
     $('btn-install-node').textContent = t('nodeInstalling');
     try {
-      const res = await callBg('env/install-node', workerBaseParams(), 240_000);
+      const res = await callBg('env/install-node', workerBaseParams(), 480_000);
       setOutputLog(res.command, res.stdout, res.stderr, 'settings');
       if (res.env) {
         state.env = res.env;
@@ -1694,7 +1696,9 @@
         renderSetupCard();
       }
       if (res.ok) {
-        showToast(t('nodeInstallOk'), 'ok');
+        showToast(res.tool === 'nodejs.org' && res.installDirLabel
+          ? t('nodeInstallOkDirect', { dir: res.installDirLabel })
+          : t('nodeInstallOk'), 'ok');
       } else if (res.errorCode === 'NODE_INSTALL_MANUAL') {
         showToast(t('nodeManualHint'), 'warn');
       } else {

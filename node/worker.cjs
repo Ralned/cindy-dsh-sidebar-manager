@@ -360,6 +360,7 @@ function buildSearchDirs(dshInfo) {
     const programData = process.env.ProgramData || 'C:\\ProgramData';
     const systemRoot = process.env.SystemRoot || 'C:\\Windows';
     extra.unshift(
+      path.join(localAppData, 'dsh-node'),
       path.join(localAppData, 'Microsoft', 'WindowsApps'),
       path.join(programFiles, 'nodejs'),
       path.join(programFilesX86, 'nodejs'),
@@ -959,6 +960,8 @@ async function inspectEnv(params) {
   }
 
   return {
+    platform: process.platform,
+    arch: process.arch,
     node: {
       ...nodeInfo,
       version: nodeVersion
@@ -1024,6 +1027,158 @@ async function handleInstallNode(params) {
     durationMs: res.durationMs,
     env
   };
+}
+
+function getManagedNodeDir() {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(localAppData, 'dsh-node');
+  }
+  return path.join(os.homedir(), '.local', 'node');
+}
+
+function getManagedNodeLabel() {
+  return process.platform === 'win32' ? '%LOCALAPPDATA%\\dsh-node' : '~/.local/node';
+}
+
+function extractArchive(archivePath, destDir, isZip) {
+  return new Promise((resolve) => {
+    if (!isDir(destDir)) fs.mkdirSync(destDir, { recursive: true });
+    let child;
+    let stderr = '';
+    let stdout = '';
+    let settled = false;
+    const finish = (ok, code, errMsg) => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok, code, stdout, stderr: errMsg ? (stderr + '\n' + errMsg).trim() : stderr.trim() });
+    };
+
+    try {
+      if (isZip && process.platform === 'win32') {
+        child = spawn('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          'Expand-Archive -LiteralPath $env:DSM_ZIP -DestinationPath $env:DSM_DEST -Force'
+        ], {
+          env: { ...process.env, DSM_ZIP: archivePath, DSM_DEST: destDir },
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+      } else {
+        child = spawn('tar', ['-xzf', archivePath, '-C', destDir], {
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+      }
+    } catch (err) {
+      finish(false, -1, String(err && err.message ? err.message : err));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      finish(false, -1, 'Archive extraction timed out.');
+    }, 180_000);
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (c) => { stdout = appendCapped(stdout, c); });
+    child.stderr.on('data', (c) => { stderr = appendCapped(stderr, c); });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      finish(false, -1, String(err && err.message ? err.message : err));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      finish(code === 0, typeof code === 'number' ? code : -1, '');
+    });
+  });
+}
+
+async function handleInstallNodeArchive(params) {
+  const archivePath = params && params.downloads && typeof params.downloads.archive === 'string'
+    ? params.downloads.archive
+    : '';
+  const filename = String((params && params.filename) || '').trim();
+  const version = String((params && params.version) || '').trim();
+
+  if (!archivePath || !isFileReadable(archivePath)) {
+    throw new Error('Downloaded Node.js archive is missing.');
+  }
+  if (!/^node-v[\d.]+-(win|darwin|linux)-(x64|arm64)\.(zip|tar\.gz)$/.test(filename)) {
+    throw new Error('Unexpected Node.js archive filename.');
+  }
+
+  const targetDir = getManagedNodeDir();
+  const targetLabel = getManagedNodeLabel();
+  const parentDir = path.dirname(targetDir);
+  if (!isDir(parentDir)) fs.mkdirSync(parentDir, { recursive: true });
+
+  const tmpDir = path.join(parentDir, `dsh-node.tmp-${Date.now()}`);
+  const oldDir = path.join(parentDir, `dsh-node.old-${Date.now()}`);
+  let movedOld = false;
+
+  try {
+    notify('dsh/log', { stream: 'info', line: `Extracting ${filename} to ${targetLabel}...` });
+    const isZip = filename.endsWith('.zip');
+    const ex = await extractArchive(archivePath, tmpDir, isZip);
+    if (!ex.ok) {
+      const env = await inspectEnv(params);
+      return {
+        ok: false,
+        code: ex.code,
+        tool: 'nodejs.org',
+        command: `extract ${filename}`,
+        stdout: ex.stdout,
+        stderr: ex.stderr || 'Failed to extract Node.js archive.',
+        env
+      };
+    }
+
+    const entries = fs.readdirSync(tmpDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+    if (entries.length !== 1) {
+      throw new Error('Unexpected archive layout: expected one top-level Node.js directory.');
+    }
+    const extractedRoot = path.join(tmpDir, entries[0].name);
+
+    if (fs.existsSync(targetDir)) {
+      fs.renameSync(targetDir, oldDir);
+      movedOld = true;
+    }
+    try {
+      fs.renameSync(extractedRoot, targetDir);
+    } catch (renameErr) {
+      if (movedOld && !fs.existsSync(targetDir)) {
+        try { fs.renameSync(oldDir, targetDir); movedOld = false; } catch {}
+      }
+      throw renameErr;
+    }
+    if (movedOld) {
+      try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch {}
+      movedOld = false;
+    }
+
+    const env = await inspectEnv(params);
+    return {
+      ok: Boolean(env.node && env.node.available),
+      code: env.node && env.node.available ? 0 : -1,
+      tool: 'nodejs.org',
+      version,
+      installDirLabel: targetLabel,
+      command: `nodejs.org ${filename}`,
+      stdout: `Installed ${version || filename} to ${targetLabel}` + (env.node && env.node.version ? ` (${env.node.version})` : ''),
+      stderr: env.node && env.node.available ? '' : 'Node.js binary not found after extraction.',
+      env
+    };
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 async function handleInstallPnpm(params) {
@@ -1580,6 +1735,8 @@ async function dispatch(request) {
       return inspectEnv(params);
     case 'env/install-node':
       return handleInstallNode(params);
+    case 'env/install-node-archive':
+      return handleInstallNodeArchive(params);
     case 'env/install-pnpm':
       return handleInstallPnpm(params);
     case 'env/bootstrap-market':
