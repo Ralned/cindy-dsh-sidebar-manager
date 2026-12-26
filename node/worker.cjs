@@ -1,6 +1,8 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const https = require('node:https');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -1101,13 +1103,148 @@ function extractArchive(archivePath, destDir, isZip) {
   });
 }
 
-async function handleInstallNodeArchive(params) {
-  const archivePath = params && params.downloads && typeof params.downloads.archive === 'string'
-    ? params.downloads.archive
-    : '';
-  const filename = String((params && params.filename) || '').trim();
-  const version = String((params && params.version) || '').trim();
+function assertAllowedNodeUrl(rawUrl) {
+  const parsed = new URL(String(rawUrl || ''));
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'nodejs.org' || parsed.username || parsed.password || !parsed.pathname.startsWith('/dist/')) {
+    throw new Error('Only official https://nodejs.org/dist/ URLs are allowed.');
+  }
+  return parsed;
+}
 
+function httpsProbeSize(rawUrl, hops = 0) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = assertAllowedNodeUrl(rawUrl);
+    } catch (err) {
+      resolve({ ok: false, bytes: 0, error: String(err && err.message ? err.message : err) });
+      return;
+    }
+    const req = https.request({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || 443,
+      path: parsed.pathname + parsed.search,
+      method: 'HEAD',
+      timeout: 15_000,
+      headers: { 'User-Agent': 'dsh-sidebar-manager/1.0.0' }
+    }, (res) => {
+      res.resume();
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location && hops < 5) {
+        const nextUrl = new URL(res.headers.location, parsed).toString();
+        resolve(httpsProbeSize(nextUrl, hops + 1));
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        resolve({ ok: false, bytes: 0, error: 'HTTP ' + status });
+        return;
+      }
+      const len = Number(res.headers['content-length']);
+      if (Number.isInteger(len) && len > 0) {
+        resolve({ ok: true, bytes: len });
+      } else {
+        resolve({ ok: false, bytes: 0, error: 'Missing Content-Length' });
+      }
+    });
+    req.on('timeout', () => { req.destroy(new Error('HEAD request timed out')); });
+    req.on('error', (err) => {
+      resolve({ ok: false, bytes: 0, error: (err && err.code ? err.code + ': ' : '') + String(err && err.message ? err.message : err) });
+    });
+    req.end();
+  });
+}
+
+function httpsDownloadWithSha256(rawUrl, destFile, expectedSha256, onProgress, hops = 0) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = assertAllowedNodeUrl(rawUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const req = https.get({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || 443,
+      path: parsed.pathname + parsed.search,
+      timeout: 60_000,
+      headers: { 'User-Agent': 'dsh-sidebar-manager/1.0.0' }
+    }, (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location && hops < 5) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, parsed).toString();
+        httpsDownloadWithSha256(nextUrl, destFile, expectedSha256, onProgress, hops + 1).then(resolve, reject);
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        res.resume();
+        reject(new Error(`HTTP ${status} downloading ${parsed.pathname}`));
+        return;
+      }
+
+      const total = Number(res.headers['content-length']) || 0;
+      let loaded = 0;
+      let lastPct = -1;
+      const hash = crypto.createHash('sha256');
+      const out = fs.createWriteStream(destFile);
+      let settled = false;
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { out.destroy(); } catch {}
+        try { fs.rmSync(destFile, { force: true }); } catch {}
+        reject(err);
+      };
+
+      res.on('data', (chunk) => {
+        loaded += chunk.length;
+        hash.update(chunk);
+        if (onProgress) {
+          const pct = total > 0 ? Math.floor((loaded / total) * 10) * 10 : -1;
+          if (pct !== lastPct) {
+            lastPct = pct;
+            onProgress(loaded, total, pct);
+          }
+        }
+      });
+      res.on('error', fail);
+      out.on('error', fail);
+      res.pipe(out);
+      out.on('finish', () => {
+        if (settled) return;
+        settled = true;
+        out.close(() => {
+          const actualSha = hash.digest('hex').toLowerCase();
+          const wantSha = String(expectedSha256 || '').trim().toLowerCase();
+          if (wantSha && actualSha !== wantSha) {
+            try { fs.rmSync(destFile, { force: true }); } catch {}
+            reject(new Error(`SHA-256 mismatch (expected ${wantSha.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…)`));
+            return;
+          }
+          resolve({ bytes: loaded, sha256: actualSha });
+        });
+      });
+    });
+
+    req.on('timeout', () => { req.destroy(new Error('ETIMEDOUT: download stream stalled')); });
+    req.on('error', (err) => {
+      try { fs.rmSync(destFile, { force: true }); } catch {}
+      const code = err && err.code ? `${err.code}: ` : '';
+      reject(new Error(code + String(err && err.message ? err.message : err)));
+    });
+  });
+}
+
+async function handleProbeNodeSize(params) {
+  const url = String((params && params.url) || '').trim();
+  return httpsProbeSize(url);
+}
+
+async function installNodeFromLocalArchive(archivePath, filename, version, params) {
   if (!archivePath || !isFileReadable(archivePath)) {
     throw new Error('Downloaded Node.js archive is missing.');
   }
@@ -1178,6 +1315,62 @@ async function handleInstallNodeArchive(params) {
     };
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+async function handleInstallNodeArchive(params) {
+  const archivePath = params && params.downloads && typeof params.downloads.archive === 'string'
+    ? params.downloads.archive
+    : '';
+  const filename = String((params && params.filename) || '').trim();
+  const version = String((params && params.version) || '').trim();
+  return installNodeFromLocalArchive(archivePath, filename, version, params);
+}
+
+async function handleDownloadAndInstallNode(params) {
+  const url = String((params && params.url) || '').trim();
+  const filename = String((params && params.filename) || '').trim();
+  const version = String((params && params.version) || '').trim();
+  const sha256 = String((params && params.sha256) || '').trim().toLowerCase();
+
+  assertAllowedNodeUrl(url);
+  if (!/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new Error('Valid SHA-256 checksum is required.');
+  }
+  if (!/^node-v[\d.]+-(win|darwin|linux)-(x64|arm64)\.(zip|tar\.gz)$/.test(filename)) {
+    throw new Error('Unexpected Node.js archive filename.');
+  }
+
+  const targetDir = getManagedNodeDir();
+  const parentDir = path.dirname(targetDir);
+  if (!isDir(parentDir)) fs.mkdirSync(parentDir, { recursive: true });
+  const archivePath = path.join(parentDir, `dsh-node-dl-${Date.now()}-${filename}`);
+
+  try {
+    notify('dsh/log', { stream: 'info', line: `[worker] Downloading ${filename} from nodejs.org...` });
+    await httpsDownloadWithSha256(url, archivePath, sha256, (loaded, total, pct) => {
+      const detail = total > 0
+        ? `${pct}% (${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)`
+        : `${(loaded / 1048576).toFixed(1)} MB`;
+      notify('dsh/log', { stream: 'info', line: `[worker] downloading · ${detail}` });
+    });
+    notify('dsh/log', { stream: 'info', line: `[worker] SHA-256 verified, extracting ${version}...` });
+    return await installNodeFromLocalArchive(archivePath, filename, version, params);
+  } catch (err) {
+    const env = await inspectEnv(params);
+    return {
+      ok: false,
+      code: -1,
+      step: 'node',
+      tool: 'nodejs.org',
+      errorCode: 'NODE_DOWNLOAD_FAILED',
+      command: url,
+      stdout: '',
+      stderr: String(err && err.message ? err.message : err),
+      env
+    };
+  } finally {
+    try { fs.rmSync(archivePath, { force: true }); } catch {}
   }
 }
 
@@ -1737,6 +1930,10 @@ async function dispatch(request) {
       return handleInstallNode(params);
     case 'env/install-node-archive':
       return handleInstallNodeArchive(params);
+    case 'env/probe-node-size':
+      return handleProbeNodeSize(params);
+    case 'env/download-install-node':
+      return handleDownloadAndInstallNode(params);
     case 'env/install-pnpm':
       return handleInstallPnpm(params);
     case 'env/bootstrap-market':

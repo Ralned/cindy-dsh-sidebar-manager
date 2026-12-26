@@ -98,34 +98,88 @@ function canUseDownloads() {
 
 function attachDirectFlag(env) {
   if (!env || typeof env !== 'object') return env;
-  return { ...env, nodeDirectDownload: canUseDownloads() };
+  return { ...env, nodeDirectDownload: true };
 }
 
 async function installNodeViaDirectDownload(baseParams, envInfo) {
-  if (!canUseDownloads()) {
-    return {
-      ok: false,
-      code: -1,
-      step: 'node',
-      errorCode: 'NODE_INSTALL_MANUAL',
-      manualUrl: 'https://nodejs.org/en/download',
-      command: '',
-      stdout: '',
-      stderr: 'Current Cindy host does not support cindy.downloads. Please upgrade Cindy or install Node.js LTS from https://nodejs.org/en/download.',
-      env: attachDirectFlag(envInfo)
-    };
+  const info = await resolveNodeLtsArchive(envInfo.platform, envInfo.arch);
+  let bytes = 0;
+  try {
+    const probeRes = await cindy.node.request({
+      method: 'env/probe-node-size',
+      params: { url: info.url },
+      timeoutMs: 20_000
+    });
+    if (probeRes && probeRes.ok && probeRes.result && probeRes.result.ok && Number(probeRes.result.bytes) > 0) {
+      bytes = Number(probeRes.result.bytes);
+      emitLog(`安装包大小：${(bytes / 1048576).toFixed(1)} MB`);
+    }
+  } catch {
+    // continue without pre-probed size
   }
 
-  const info = await resolveNodeLtsArchive(envInfo.platform, envInfo.arch);
-  lastDlProgressKey = '';
-  emitLog(`开始下载 ${info.filename}（官方源 + SHA-256 校验）…`);
-  const dlId = `node-lts-${Date.now()}`;
-  const dl = await cindy.downloads.start({
-    id: dlId,
-    url: info.url,
-    sha256: info.sha256
+  let dlFailureNote = '';
+  if (canUseDownloads()) {
+    lastDlProgressKey = '';
+    emitLog(`开始下载 ${info.filename}（官方源 + SHA-256 校验）…`);
+    const dlId = `node-lts-${Date.now()}`;
+    const dlArgs = {
+      id: dlId,
+      url: info.url,
+      sha256: info.sha256,
+      ...(bytes > 0 ? { bytes } : {})
+    };
+    const dl = await cindy.downloads.start(dlArgs);
+    if (dl && dl.ok && dl.token) {
+      emitLog(`下载并校验完成${dl.fromCache ? '（命中缓存）' : ''}，正在解压安装 ${info.version}…`);
+      const extractRes = await cindy.node.request({
+        method: 'env/install-node-archive',
+        params: {
+          ...baseParams,
+          version: info.version,
+          filename: info.filename
+        },
+        downloadTokens: { archive: dl.token },
+        timeoutMs: 120_000,
+        maxTotalMs: 300_000
+      });
+      if (!extractRes || !extractRes.ok) {
+        return {
+          ok: false,
+          code: -1,
+          step: 'node',
+          errorCode: 'NODE_EXTRACT_FAILED',
+          command: info.filename,
+          stdout: '',
+          stderr: (extractRes && (extractRes.message || extractRes.error)) || 'Failed to extract Node.js archive.',
+          env: attachDirectFlag(envInfo)
+        };
+      }
+      const result = extractRes.result || {};
+      return {
+        ...result,
+        env: attachDirectFlag(result.env || envInfo)
+      };
+    }
+
+    dlFailureNote = [dl && dl.errorCode, dl && dl.message].filter(Boolean).join(': ') || 'unknown error';
+    emitLog(`宿主下载通道未成功（${dlFailureNote}），切换为 Node 工作进程直连下载（同样校验 SHA-256）…`);
+  }
+
+  const workerDlRes = await cindy.node.request({
+    method: 'env/download-install-node',
+    params: {
+      ...baseParams,
+      url: info.url,
+      filename: info.filename,
+      version: info.version,
+      sha256: info.sha256
+    },
+    timeoutMs: 90_000,
+    maxTotalMs: 420_000
   });
-  if (!dl || !dl.ok || !dl.token) {
+  if (!workerDlRes || !workerDlRes.ok) {
+    const errText = (workerDlRes && (workerDlRes.message || workerDlRes.error)) || 'Worker download failed.';
     return {
       ok: false,
       code: -1,
@@ -133,37 +187,15 @@ async function installNodeViaDirectDownload(baseParams, envInfo) {
       errorCode: 'NODE_DOWNLOAD_FAILED',
       command: info.url,
       stdout: '',
-      stderr: (dl && (dl.message || dl.errorCode)) || 'Failed to download official Node.js archive.',
+      stderr: dlFailureNote ? `[cindy.downloads] ${dlFailureNote}\n[worker] ${errText}` : errText,
       env: attachDirectFlag(envInfo)
     };
   }
 
-  emitLog(`下载并校验完成${dl.fromCache ? '（命中缓存）' : ''}，正在解压安装 ${info.version}…`);
-  const extractRes = await cindy.node.request({
-    method: 'env/install-node-archive',
-    params: {
-      ...baseParams,
-      version: info.version,
-      filename: info.filename
-    },
-    downloadTokens: { archive: dl.token },
-    timeoutMs: 120_000,
-    maxTotalMs: 300_000
-  });
-  if (!extractRes || !extractRes.ok) {
-    return {
-      ok: false,
-      code: -1,
-      step: 'node',
-      errorCode: 'NODE_EXTRACT_FAILED',
-      command: info.filename,
-      stdout: '',
-      stderr: (extractRes && (extractRes.message || extractRes.error)) || 'Failed to extract Node.js archive.',
-      env: attachDirectFlag(envInfo)
-    };
+  const result = workerDlRes.result || {};
+  if (!result.ok && dlFailureNote) {
+    result.stderr = `[cindy.downloads] ${dlFailureNote}\n[worker] ${result.stderr || 'failed'}`;
   }
-
-  const result = extractRes.result || {};
   return {
     ...result,
     env: attachDirectFlag(result.env || envInfo)
@@ -208,7 +240,7 @@ async function handleBootstrapMarketFlow(params) {
   let nodeStdout = '';
   let nodeStderr = '';
 
-  if (!(env.node && env.node.available) && !(env.nodeInstaller && env.nodeInstaller.available) && canUseDownloads()) {
+  if (!(env.node && env.node.available) && !(env.nodeInstaller && env.nodeInstaller.available)) {
     const dlRes = await installNodeViaDirectDownload(safeParams, env);
     if (!dlRes.ok) {
       let state = null;
