@@ -10,6 +10,21 @@ A Cindy plugin to browse the public **DeepSeek Harness (`dsh`)** plugin catalog 
 
 ---
 
+## 界面截图 / Screenshots
+
+> 以下截图由本插件真实前端页面配合脱敏示例数据渲染。 / Rendered from the real plugin UI with sanitized sample data.
+
+### 市场浏览 / Market
+![DSH 插件市场](screenshots/market.png)
+
+### 已安装插件 / Installed Plugins
+![已安装插件](screenshots/plugins.png)
+
+### 环境、Web UI 与 Cordis 补丁设置 / Settings & Patches
+![设置与补丁](screenshots/settings.png)
+
+---
+
 ## 功能特性 / Features
 
 - **市场（默认首页）**：通过 `cindy.fetch` 拉取官方 Format-1 索引（`cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json`，回落 `dshmarket.com/index.json`，15 分钟缓存），支持搜索、分类、排序、分页与一键安装。
